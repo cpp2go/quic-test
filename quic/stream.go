@@ -45,6 +45,7 @@ type Stream struct {
 
 func newStream(streamID protocol.StreamID, conn *Connection) *Stream {
 	s := &Stream{
+		finalSize:   -1,
 		streamID:    streamID,
 		conn:        conn,
 		maxData:     1048576, // initial flow control limit (1MB)
@@ -233,20 +234,25 @@ func (s *Stream) SetDeadline(t time.Time) error {
 
 // tryFlushPending 检查 pending 中是否有可拼接到 readBuf 的数据
 func (s *Stream) tryFlushPending() {
-	for key := s.reassemblyOffset; ; key = s.reassemblyOffset {
-		chunk, ok := s.pending[key]
-		if !ok {
+	for {
+		progress := false
+		for offset, chunk := range s.pending {
+			if offset > s.reassemblyOffset {
+				continue
+			}
+			delete(s.pending, offset)
+			end := offset + protocol.ByteCount(len(chunk))
+			if end > s.reassemblyOffset {
+				s.readBuf = append(s.readBuf, chunk[s.reassemblyOffset-offset:]...)
+				s.reassemblyOffset = end
+				progress = true
+			}
+		}
+		if !progress {
 			break
 		}
-		delete(s.pending, key)
-		s.readBuf = append(s.readBuf, chunk...)
-		s.reassemblyOffset += protocol.ByteCount(len(chunk))
 	}
-	// pending 全部拼完后，检查是否有 FIN 待处理
-	if len(s.pending) == 0 && s.pendingFn {
-		s.finRead = true
-		s.pendingFn = false
-	}
+	s.finRead = s.finalSize >= 0 && s.reassemblyOffset == s.finalSize
 }
 
 // handleStreamData processes incoming stream data.
@@ -259,27 +265,25 @@ func (s *Stream) handleStreamData(offset protocol.ByteCount, data []byte, fin bo
 	}
 
 	end := offset + protocol.ByteCount(len(data))
+	if fin {
+		s.finalSize = end
+	}
 	// 丢弃重复/已消费的数据（重传包会携带相同偏移量的数据）
 	if end <= s.reassemblyOffset {
-		if fin {
-			s.tryFlushPending() // 内部已处理 pendingFn → finRead
-		}
+		s.tryFlushPending()
+		s.readCond.Broadcast()
 		return
 	}
 
-	if offset == s.reassemblyOffset {
-		s.readBuf = append(s.readBuf, data...)
+	if offset <= s.reassemblyOffset {
+		s.readBuf = append(s.readBuf, data[s.reassemblyOffset-offset:]...)
 		s.reassemblyOffset = end
-		if fin {
-			s.finRead = true
-		}
 		s.tryFlushPending()
 		s.readCond.Broadcast()
 	} else {
 		// 乱序到达，暂存到 pending 等待按序拼接
-		s.pending[offset] = data
-		if fin {
-			s.pendingFn = true
+		if len(data) > len(s.pending[offset]) {
+			s.pending[offset] = data
 		}
 	}
 

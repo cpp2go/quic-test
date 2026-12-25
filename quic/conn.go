@@ -51,7 +51,8 @@ type ConnectionState struct {
 
 // Connection represents a single QUIC connection.
 type Connection struct {
-	version protocol.Version
+	perspective protocol.Perspective
+	version     protocol.Version
 
 	// Connection IDs
 	destConnID protocol.ConnectionID // destination connection ID (remote)
@@ -149,6 +150,7 @@ type sentPacket struct {
 
 func newServerConnection(conn net.PacketConn, remoteAddr net.Addr, destConnID, srcConnID protocol.ConnectionID, version protocol.Version, cfg *Config) *Connection {
 	c := &Connection{
+		perspective:         protocol.PerspectiveServer,
 		version:             version,
 		destConnID:          destConnID,
 		srcConnID:           srcConnID,
@@ -196,6 +198,7 @@ func (c *Connection) initCongestionRTT() {
 
 func newClientConnection(conn net.PacketConn, remoteAddr net.Addr, destConnID, srcConnID protocol.ConnectionID, version protocol.Version, cfg *Config) *Connection {
 	c := &Connection{
+		perspective:         protocol.PerspectiveClient,
 		version:             version,
 		destConnID:          destConnID,
 		srcConnID:           srcConnID,
@@ -330,7 +333,7 @@ func (c *Connection) openStream(stype protocol.StreamType) (*Stream, error) {
 		c.nextUni++
 	}
 
-	streamID := protocol.StreamIDFromParts(streamNum, stype, protocol.PerspectiveClient)
+	streamID := protocol.StreamIDFromParts(streamNum, stype, c.perspective)
 	s := newStream(streamID, c)
 	c.streams[streamID] = s
 
@@ -341,8 +344,9 @@ func (c *Connection) openStream(stype protocol.StreamType) (*Stream, error) {
 // CloseWithError closes the connection with an error.
 func (c *Connection) CloseWithError(code protocol.ErrCode, reason string) error {
 	c.closeOnce.Do(func() {
-		c.closed.Store(true)
+		c.closeMu.Lock()
 		c.closeErr = fmt.Errorf("%s (code %d)", reason, code)
+		c.closeMu.Unlock()
 
 		// Send CONNECTION_CLOSE frame
 		frame := &wire.ConnectionCloseFrame{
@@ -351,6 +355,7 @@ func (c *Connection) CloseWithError(code protocol.ErrCode, reason string) error 
 			ReasonPhrase:  reason,
 		}
 		c.sendFrame(frame)
+		c.closed.Store(true)
 
 		// Close all streams
 		c.streamsMu.Lock()
@@ -564,6 +569,9 @@ func (c *Connection) handleStreamFrame(f *wire.StreamFrame) {
 }
 
 func (c *Connection) handleAckFrame(f *wire.AckFrame) {
+	if len(f.AckRanges) == 0 {
+		return
+	}
 	largestAcked := f.AckRanges[0].Largest
 	now := time.Now()
 
@@ -581,16 +589,19 @@ func (c *Connection) handleAckFrame(f *wire.AckFrame) {
 		c.rttStats.UpdateRTT(sp.time, f.DelayTime, now)
 	}
 
-	// Process ACKs: O(ranges) using map, not O(history)
-	for _, ar := range f.AckRanges {
-		for pn := ar.Smallest; pn <= ar.Largest; pn++ {
-			sp, ok := c.sendPacketMap[pn]
-			if !ok || sp.acked {
+	// Visit tracked packets only, so peer-controlled ranges cannot cause unbounded loops.
+	for pn, sp := range c.sendPacketMap {
+		if sp.acked {
+			continue
+		}
+		for _, ar := range f.AckRanges {
+			if pn < ar.Smallest || pn > ar.Largest {
 				continue
 			}
 			packetSize := int64(sp.dataLen)
 			c.congestion.OnPacketAcked(packetSize, int64(sp.pn), now)
 			sp.acked = true
+			break
 		}
 	}
 
@@ -731,7 +742,9 @@ func (c *Connection) handleMaxStreamsFrame(f *wire.MaxStreamsFrame) {
 func (c *Connection) handleConnectionCloseFrame(f *wire.ConnectionCloseFrame) {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
+		c.closeMu.Lock()
 		c.closeErr = fmt.Errorf("remote closed: %s (code %d)", f.ReasonPhrase, f.ErrorCode)
+		c.closeMu.Unlock()
 
 		c.streamsMu.Lock()
 		for _, s := range c.streams {
@@ -870,17 +883,18 @@ func (c *Connection) sendFrame(frame wire.Frame) bool {
 
 	// 将待打包的控制帧（ACK、MAX_STREAM_DATA）合并到同一个包中，不超过 MTU
 	mtuLimit := int(c.maxPacketSize)
-	for i, pf := range c.pendingFrames {
+	consumedFrames := 0
+	for _, pf := range c.pendingFrames {
 		prevLen := len(c.sendBuf)
 		c.sendBuf, err = pf.Append(c.sendBuf, c.version)
 		if err != nil || len(c.sendBuf) > mtuLimit {
 			// 超出包大小限制，回退并保留后续帧
 			c.sendBuf = c.sendBuf[:prevLen]
-			c.pendingFrames = c.pendingFrames[i:]
 			break
 		}
+		consumedFrames++
 	}
-	c.pendingFrames = c.pendingFrames[:0]
+	c.pendingFrames = c.pendingFrames[consumedFrames:]
 
 	packetSize := int64(len(c.sendBuf))
 

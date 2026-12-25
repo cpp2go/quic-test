@@ -69,6 +69,9 @@ func parseAckFrame(data []byte) (*AckFrame, int, error) {
 	offset += consumed
 
 	// Build the first range
+	if firstRange > largestAcked {
+		return nil, 0, fmt.Errorf("invalid first ACK range")
+	}
 	f.AckRanges = append(f.AckRanges, AckRange{
 		Largest:  protocol.PacketNumber(largestAcked),
 		Smallest: protocol.PacketNumber(largestAcked - firstRange),
@@ -91,6 +94,9 @@ func parseAckFrame(data []byte) (*AckFrame, int, error) {
 		offset += consumed
 
 		prevRange := f.AckRanges[len(f.AckRanges)-1]
+		if prevRange.Smallest < 2 || gap > uint64(prevRange.Smallest-2) || blockLen > uint64(prevRange.Smallest-2)-gap {
+			return nil, 0, fmt.Errorf("invalid ACK range")
+		}
 		newRange := AckRange{
 			Largest:  prevRange.Smallest - protocol.PacketNumber(gap) - 2,
 			Smallest: prevRange.Smallest - protocol.PacketNumber(gap) - 2 - protocol.PacketNumber(blockLen),
